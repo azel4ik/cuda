@@ -1,0 +1,279 @@
+#define NOMINMAX
+#include <mpi.h>
+#include <iostream>
+#include <vector>
+#include <cmath>
+#include <cstring>
+#include <algorithm>
+
+using namespace std;
+
+extern "C" {
+    void gpu_select_device(int rank, int devicesPerNode);
+    double* gpu_alloc(size_t count);
+    void gpu_free(double* ptr);
+    void gpu_memset_zero(double* ptr, size_t count);
+    void gpu_copy_h2d(double* dst, const double* src, size_t count);
+    void gpu_copy_d2h(double* dst, const double* src, size_t count);
+    void gpu_applyA(const double* u, double* res, const double* Q, int locNx, int locNy, int strideY, double ix, double iy);
+}
+
+struct MpiContext {
+    int rank, size;
+    int dims[2], periods[2];
+    int coords[2];
+    int left, right, top, bottom;
+    int loc_Nx, loc_Ny;
+    int start_x, start_y;
+    MPI_Comm cart_comm;
+};
+
+struct Solver {
+    int M, N;
+    double hx, hy, eps;
+    int Nx, Ny;
+    MpiContext mpi;
+    size_t sz;
+
+    double* Q, * F, * B, * v0;
+    double* w, * r, * z, * p, * Ap;
+
+    Solver(int m, int n, MpiContext& info) : M(m), N(n), mpi(info) {
+        hx = 2.0 / M;
+        hy = 2.0 / N;
+        eps = max(hx, hy) * max(hx, hy);
+
+        Nx = mpi.loc_Nx + 2;
+        Ny = mpi.loc_Ny + 2;
+        sz = (size_t)Nx * Ny;
+
+        Q = gpu_alloc(sz);
+        F = gpu_alloc(sz);
+        B = gpu_alloc(sz);
+        v0 = gpu_alloc(sz);
+        w = gpu_alloc(sz);
+        r = gpu_alloc(sz);
+        z = gpu_alloc(sz);
+        p = gpu_alloc(sz);
+        Ap = gpu_alloc(sz);
+
+        for (double* ptr : { Q, F, B, v0, w, r, z, p, Ap }) gpu_memset_zero(ptr, sz);
+    }
+
+    ~Solver() {
+        for (double* ptr : { Q, F, B, v0, w, r, z, p, Ap }) gpu_free(ptr);
+    }
+
+    int idHost(int i, int j) { return i * Ny + j; }
+    double xCoord(int i) { return -1.0 + (mpi.start_x + i - 1) * hx; }
+    double yCoord(int j) { return -1.0 + (mpi.start_y + j - 1) * hy; }
+
+    double getFrac(int i, int j) {
+        const double x0 = xCoord(i) - 0.5 * hx;
+        const double x1 = xCoord(i) + 0.5 * hx;
+        const double y0 = yCoord(j) - 0.5 * hy;
+        const double y1 = yCoord(j) + 0.5 * hy;
+        const double xc = xCoord(i);
+        const double yc = yCoord(j);
+        const double cellArea = hx * hy;
+        const double epsGeom = 1e-12;
+        const double dx = xc - 1.0;
+        const double dy = yc - 1.0;
+        const double dist = sqrt(dx * dx + dy * dy);
+        const double halfDiag = 0.5 * sqrt(hx * hx + hy * hy);
+
+        if (dist - halfDiag >= 1.0) return 1.0;
+        if (dist + halfDiag <= 1.0) return 0.0;
+
+        using Point = pair<double, double>;
+        vector<Point> pts;
+        auto addPoint = [&](double px, double py) {
+            if (px < x0 - epsGeom || px > x1 + epsGeom || py < y0 - epsGeom || py > y1 + epsGeom) return;
+            for (const auto& p : pts) {
+                if (fabs(p.first - px) < epsGeom && fabs(p.second - py) < epsGeom) return;
+            }
+            pts.push_back({ px, py });
+        };
+
+        for (double xb : {x0, x1}) {
+            double val = 1.0 - (xb - 1.0) * (xb - 1.0);
+            if (val >= -epsGeom) {
+                val = max(0.0, val);
+                double d = sqrt(val);
+                addPoint(xb, 1.0 - d);
+                addPoint(xb, 1.0 + d);
+            }
+        }
+        for (double yb : {y0, y1}) {
+            double val = 1.0 - (yb - 1.0) * (yb - 1.0);
+            if (val >= -epsGeom) {
+                val = max(0.0, val);
+                double d = sqrt(val);
+                addPoint(1.0 - d, yb);
+                addPoint(1.0 + d, yb);
+            }
+        }
+        if (pts.size() < 2) return (dist < 1.0) ? 0.0 : 1.0;
+
+        size_t ia = 0, ib = 1;
+        double maxDist2 = -1.0;
+        for (size_t a = 0; a < pts.size(); a++) {
+            for (size_t b = a + 1; b < pts.size(); ++b) {
+                double vx = pts[a].first - pts[b].first;
+                double vy = pts[a].second - pts[b].second;
+                double d2 = vx * vx + vy * vy;
+                if (d2 > maxDist2) {
+                    maxDist2 = d2;
+                    ia = a;
+                    ib = b;
+                }
+            }
+        }
+        const Point A = pts[ia];
+        const Point B = pts[ib];
+        auto side = [&](const Point& p) {return (B.first - A.first) * (p.second - A.second) - (B.second - A.second) * (p.first - A.first); };
+        const double centerSide = side({ 1.0, 1.0 });
+        vector<Point> poly = { {x0, y0}, {x1, y0}, {x1, y1}, {x0, y1} };
+        vector<Point> clipped;
+
+        for (size_t k = 0; k < poly.size(); k++) {
+            const Point P = poly[k];
+            const Point R = poly[(k + 1) % poly.size()];
+            const double sP = side(P);
+            const double sR = side(R);
+            const bool inP = centerSide * sP >= -epsGeom;
+            const bool inR = centerSide * sR >= -epsGeom;
+            if (inP) clipped.push_back(P);
+            if (inP != inR) {
+                const double denom = sP - sR;
+                if (fabs(denom) > epsGeom) {
+                    const double t = sP / denom;
+                    clipped.push_back({ P.first + t * (R.first - P.first), P.second + t * (R.second - P.second) });
+                }
+            }
+        }
+        double S_circle = 0.0;
+        if (clipped.size() >= 3) {
+            for (size_t k = 0; k < clipped.size(); k++) {
+                const Point& P = clipped[k];
+                const Point& R = clipped[(k + 1) % clipped.size()];
+                S_circle += P.first * R.second - R.first * P.second;
+            }
+            S_circle = 0.5 * fabs(S_circle);
+        }
+        S_circle = max(0.0, min(cellArea, S_circle));
+        return 1.0 - S_circle / cellArea;
+    }
+
+    void initHostThenUpload() {
+        vector<double> hQ(sz, 0), hF(sz, 0), hB(sz, 0), hV0(sz, 0);
+        double invEps2 = 1.0 / (eps * eps);
+
+        for (int i = 0; i < Nx; i++)
+            for (int j = 0; j < Ny; j++)
+                hV0[idHost(i, j)] = sin(xCoord(i) + yCoord(j));
+
+        for (int i = 1; i <= mpi.loc_Nx; i++) {
+            for (int j = 1; j <= mpi.loc_Ny; j++) {
+                int k = idHost(i, j);
+                int gi = mpi.start_x + i - 1;
+                int gj = mpi.start_y + j - 1;
+                double frac = getFrac(i, j);
+                hQ[k] = (1.0 - frac) * invEps2;
+                hF[k] = frac;
+                hB[k] = hF[k] + hQ[k] * hV0[k];
+                if (gi == 1)     hB[k] += hV0[idHost(i - 1, j)] / (hx * hx);
+                if (gi == M - 1) hB[k] += hV0[idHost(i + 1, j)] / (hx * hx);
+                if (gj == 1)     hB[k] += hV0[idHost(i, j - 1)] / (hy * hy);
+                if (gj == N - 1) hB[k] += hV0[idHost(i, j + 1)] / (hy * hy);
+            }
+        }
+        gpu_copy_h2d(Q, hQ.data(), sz);
+        gpu_copy_h2d(F, hF.data(), sz);
+        gpu_copy_h2d(B, hB.data(), sz);
+        gpu_copy_h2d(v0, hV0.data(), sz);
+    }
+};
+
+static void chooseDims(int P, int Nx, int Ny, int dims[2]) {
+    double best = 1e300;
+    dims[0] = P;
+    dims[1] = 1;
+    for (int px = 1; px <= P; px++) {
+        if (P % px) continue;
+        int py = P / px;
+        double ratio = (double(Nx) / px) / (double(Ny) / py);
+        double score = fabs(log(ratio));
+        if (score < best - 1e-12) { best = score; dims[0] = px; dims[1] = py; }
+    }
+}
+
+int main(int argc, char** argv) {
+    int provided;
+    MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
+
+    MpiContext mpi;
+    MPI_Comm_rank(MPI_COMM_WORLD, &mpi.rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &mpi.size);
+
+    int M = argc > 1 ? atoi(argv[1]) : 80;
+    int N = argc > 2 ? atoi(argv[2]) : 80;
+    int devicesPerNode = argc > 3 ? atoi(argv[3]) : 2;
+
+    chooseDims(mpi.size, M - 1, N - 1, mpi.dims);
+    mpi.periods[0] = mpi.periods[1] = 0;
+    MPI_Cart_create(MPI_COMM_WORLD, 2, mpi.dims, mpi.periods, 0, &mpi.cart_comm);
+    MPI_Comm_rank(mpi.cart_comm, &mpi.rank);
+    MPI_Cart_coords(mpi.cart_comm, mpi.rank, 2, mpi.coords);
+    MPI_Cart_shift(mpi.cart_comm, 0, 1, &mpi.left, &mpi.right);
+    MPI_Cart_shift(mpi.cart_comm, 1, 1, &mpi.bottom, &mpi.top);
+
+    int Px = mpi.dims[0], Py = mpi.dims[1];
+    int Nx = M - 1, Ny = N - 1;
+    int base_x = Nx / Px, rem_x = Nx % Px;
+    int base_y = Ny / Py, rem_y = Ny % Py;
+    mpi.loc_Nx = base_x + (mpi.coords[0] < rem_x ? 1 : 0);
+    mpi.loc_Ny = base_y + (mpi.coords[1] < rem_y ? 1 : 0);
+    mpi.start_x = 1 + mpi.coords[0] * base_x + min(mpi.coords[0], rem_x);
+    mpi.start_y = 1 + mpi.coords[1] * base_y + min(mpi.coords[1], rem_y);
+
+    gpu_select_device(mpi.rank, devicesPerNode);
+
+    {
+        Solver s(M, N, mpi);
+        s.initHostThenUpload();
+
+        double ix = 1.0 / (s.hx * s.hx);
+        double iy = 1.0 / (s.hy * s.hy);
+        
+        vector<double> hApCpu(s.sz, 0.0);
+        vector<double> hV0(s.sz), hQ(s.sz), hApGpu(s.sz);
+
+        gpu_copy_d2h(hV0.data(), s.v0, s.sz);
+        gpu_copy_d2h(hQ.data(), s.Q, s.sz);
+
+        for (int i = 1; i <= mpi.loc_Nx; i++) {
+            for (int j = 1; j <= mpi.loc_Ny; j++) {
+                int k = i * s.Ny + j;
+                hApCpu[k] = (2 * ix + 2 * iy + hQ[k]) * hV0[k]
+                    - ix * (hV0[k - s.Ny] + hV0[k + s.Ny])
+                    - iy * (hV0[k - 1] + hV0[k + 1]);
+            }
+        }
+
+        gpu_applyA(s.v0, s.Ap, s.Q, mpi.loc_Nx, mpi.loc_Ny, s.Ny, ix, iy);
+        gpu_copy_d2h(hApGpu.data(), s.Ap, s.sz);
+
+        double maxDiff = 0;
+        for (size_t k = 0; k < s.sz; k++)
+            maxDiff = max(maxDiff, fabs(hApGpu[k] - hApCpu[k]));
+
+        if (mpi.rank == 0) {
+            cout << "applyA GPU vs CPU max diff: " << maxDiff << "\n";
+            cout << "Solver constructed OK, grid " << M << "x" << N << "\n";
+        }
+    }
+
+    MPI_Finalize();
+    return 0;
+}
