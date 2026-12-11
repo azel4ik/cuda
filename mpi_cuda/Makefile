@@ -11,7 +11,7 @@ TARGET = solver_cuda
 all: $(TARGET)
 
 $(TARGET): main.o kernel.o
-	$(HOST_COMP) main.o kernel.o -L$(CUDA_HOME)/lib64 -lcudart -lstdc++ -o $(TARGET)
+	$(HOST_COMP) main.o kernel.o -L$(CUDA_HOME)/lib64 -lcudart -lstdc++ -libmc++ -Wl,--rpath=/opt/ibm/xlC/16.1.1/lib -o $(TARGET)
 
 main.o: main.cpp
 	$(HOST_COMP) $(CXXFLAGS) -c main.cpp -o main.o
