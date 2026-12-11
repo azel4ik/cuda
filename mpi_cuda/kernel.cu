@@ -62,11 +62,72 @@ __global__ void applyAKernel(const double* u, double* res, const double* Q,
             - iy * (u[k - 1] + u[k + 1]);
 }
 
-extern "C" void gpu_applyA(const double* u, double* res, const double* Q,
+extern "C" 
+
+void gpu_applyA(const double* u, double* res, const double* Q,
                             int locNx, int locNy, int strideY,
                             double ix, double iy)
 {
     dim3 block(16, 16);
     dim3 grid((locNy + block.x - 1) / block.x, (locNx + block.y - 1) / block.y);
     applyAKernel<<<grid, block>>>(u, res, Q, locNx, locNy, strideY, ix, iy);
+}
+
+__device__ double atomicAddDouble(double* address, double val) {
+    unsigned long long* addr_ull = (unsigned long long*)address;
+    unsigned long long old = *addr_ull, assumed;
+    do {
+        assumed = old;
+        old = atomicCAS(addr_ull, assumed,
+            __double_as_longlong(val + __longlong_as_double(assumed)));
+    } while (assumed != old);
+    return __longlong_as_double(old);
+}
+
+__global__ void scalarKernel(const double* a, const double* b, double* result,
+                              int locNx, int locNy, int strideY)
+{
+    int i = blockIdx.y * blockDim.y + threadIdx.y + 1;
+    int j = blockIdx.x * blockDim.x + threadIdx.x + 1;
+    if (i > locNx || j > locNy) return;
+    int k = i * strideY + j + 1;
+    atomicAddDouble(result, a[k] * b[k]);
+}
+
+extern "C" double gpu_scalar_local(const double* a, const double* b,
+                                    int locNx, int locNy, int strideY)
+{
+    static double* d_result = nullptr;
+    if (!d_result) CUDA_CHECK(cudaMalloc(&d_result, sizeof(double)));
+    CUDA_CHECK(cudaMemset(d_result, 0, sizeof(double)));
+
+    dim3 block(16, 16);
+    dim3 grid((locNy + block.x - 1) / block.x, (locNx + block.y - 1) / block.y);
+    scalarKernel<<<grid, block>>>(a, b, d_result, locNx, locNy, strideY);
+    CUDA_CHECK(cudaGetLastError());
+
+    double h_result = 0;
+    CUDA_CHECK(cudaMemcpy(&h_result, d_result, sizeof(double), cudaMemcpyDeviceToHost));
+    return h_result;
+}
+
+__global__ void precondKernel(const double* r, double* z, const double* Q,
+                               int locNx, int locNy, int strideY,
+                               double ix, double iy)
+{
+    int i = blockIdx.y * blockDim.y + threadIdx.y + 1;
+    int j = blockIdx.x * blockDim.x + threadIdx.x + 1;
+    if (i > locNx || j > locNy) return;
+    int k = i * strideY + j;
+    z[k] = r[k] / (2 * ix + 2 * iy + Q[k]);
+}
+
+extern "C" void gpu_precond(const double* r, double* z, const double* Q,
+                             int locNx, int locNy, int strideY,
+                             double ix, double iy)
+{
+    dim3 block(16, 16);
+    dim3 grid((locNy + block.x - 1) / block.x, (locNx + block.y - 1) / block.y);
+    precondKernel<<<grid, block>>>(r, z, Q, locNx, locNy, strideY, ix, iy);
+    CUDA_CHECK(cudaGetLastError());
 }
