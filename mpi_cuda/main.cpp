@@ -18,6 +18,9 @@ extern "C" {
     void gpu_applyA(const double* u, double* res, const double* Q, int locNx, int locNy, int strideY, double ix, double iy);
     double gpu_scalar_local(const double* a, const double* b, int locNx, int locNy, int strideY);
     void gpu_precond(const double* r, double* z, const double* Q, int locNx, int locNy, int strideY, double ix, double iy);
+    void gpu_sub(const double* B, const double* Ap, double* r, int locNx, int locNy, int strideY);
+    void gpu_update_wr(double* w, double* r, const double* p, const double* Ap, double alpha, int locNx, int locNy, int strideY);
+    void gpu_update_p(double* p, const double* z, double beta, int locNx, int locNy, int strideY);
 }
 
 struct MpiContext {
@@ -213,13 +216,8 @@ struct Solver {
         double ix = 1.0 / (hx * hx), iy = 1.0 / (hy * hy);
 
         gpu_applyA(w, Ap, Q, mpi.loc_Nx, mpi.loc_Ny, Ny, ix, iy);
-        for(int i=1; i<=mpi.loc_Nx; i++){
-            for(int j=1; j<=mpi.loc_Ny; j++){
-                int k = i*Ny + j;
-                r[k] = B[k] - Ap[k];
-            }
-        }
-	precond();
+        gpu_sub(B, Ap, r, mpi.loc_Nx, mpi.loc_Ny, Ny);
+	    precond();
         double rz = scalar(r, z);
 
         for (int iter = 0; iter < maxIter; iter++) {
@@ -228,13 +226,7 @@ struct Solver {
             if (denom <= 0) return -1;
             double alpha = rz / denom;
 
-            for (int i = 1; i <= mpi.loc_Nx; i++) {
-                for (int j = 1; j <= mpi.loc_Ny; j++) {
-                    int k = i * Ny + j;
-                    w[k] += alpha * p[k];
-                    r[k] -= alpha * Ap[k];
-                }
-            }
+            gpu_update_wr(w, r, p, Ap, alpha, mpi.loc_Nx, mpi.loc_Ny, Ny);
 
             double chNorm = fabs(alpha) * sqrt(scalar(p, p));
             if (chNorm < delta) {
@@ -246,12 +238,7 @@ struct Solver {
             precond();
             double rzNew = scalar(r, z);
             double beta = rzNew / rz;
-            for (int i = 1; i <= mpi.loc_Nx; i++) {
-                for (int j = 1; j <= mpi.loc_Ny; j++) {
-                    int k = i * Ny + j;
-                    p[k] = z[k] + beta * p[k];
-                }
-            }
+            gpu_update_p(p, z, beta, mpi.loc_Nx, mpi.loc_Ny, Ny);
             rz = rzNew;
         }
         return -1;

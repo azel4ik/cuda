@@ -131,3 +131,55 @@ extern "C" void gpu_precond(const double* r, double* z, const double* Q,
     precondKernel<<<grid, block>>>(r, z, Q, locNx, locNy, strideY, ix, iy);
     CUDA_CHECK(cudaGetLastError());
 }
+
+__global__ void subKernel(const double* B, const double* Ap, double* r,
+                           int locNx, int locNy, int strideY)
+{
+    int i = blockIdx.y * blockDim.y + threadIdx.y + 1;
+    int j = blockIdx.x * blockDim.x + threadIdx.x + 1;
+    if (i > locNx || j > locNy) return;
+    int k = i * strideY + j;
+    r[k] = B[k] - Ap[k];
+}
+extern "C" void gpu_sub(const double* B, const double* Ap, double* r,
+                         int locNx, int locNy, int strideY) {
+    dim3 block(16, 16);
+    dim3 grid((locNy + block.x - 1) / block.x, (locNx + block.y - 1) / block.y);
+    subKernel<<<grid, block>>>(B, Ap, r, locNx, locNy, strideY);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void updateWRKernel(double* w, double* r, const double* p, const double* Ap,
+                                double alpha, int locNx, int locNy, int strideY)
+{
+    int i = blockIdx.y * blockDim.y + threadIdx.y + 1;
+    int j = blockIdx.x * blockDim.x + threadIdx.x + 1;
+    if (i > locNx || j > locNy) return;
+    int k = i * strideY + j;
+    w[k] += alpha * p[k];
+    r[k] -= alpha * Ap[k];
+}
+extern "C" void gpu_update_wr(double* w, double* r, const double* p, const double* Ap,
+                               double alpha, int locNx, int locNy, int strideY) {
+    dim3 block(16, 16);
+    dim3 grid((locNy + block.x - 1) / block.x, (locNx + block.y - 1) / block.y);
+    updateWRKernel<<<grid, block>>>(w, r, p, Ap, alpha, locNx, locNy, strideY);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void updatePKernel(double* p, const double* z, double beta,
+                               int locNx, int locNy, int strideY)
+{
+    int i = blockIdx.y * blockDim.y + threadIdx.y + 1;
+    int j = blockIdx.x * blockDim.x + threadIdx.x + 1;
+    if (i > locNx || j > locNy) return;
+    int k = i * strideY + j;
+    p[k] = z[k] + beta * p[k];
+}
+extern "C" void gpu_update_p(double* p, const double* z, double beta,
+                              int locNx, int locNy, int strideY) {
+    dim3 block(16, 16);
+    dim3 grid((locNy + block.x - 1) / block.x, (locNx + block.y - 1) / block.y);
+    updatePKernel<<<grid, block>>>(p, z, beta, locNx, locNy, strideY);
+    CUDA_CHECK(cudaGetLastError());
+}
