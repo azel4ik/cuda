@@ -16,6 +16,8 @@ extern "C" {
     void gpu_copy_h2d(double* dst, const double* src, size_t count);
     void gpu_copy_d2h(double* dst, const double* src, size_t count);
     void gpu_applyA(const double* u, double* res, const double* Q, int locNx, int locNy, int strideY, double ix, double iy);
+    double gpu_scalar_local(const double* a, const double* b, int locNx, int locNy, int strideY);
+    void gpu_precond(const double* r, double* z, const double* Q, int locNx, int locNy, int strideY, double ix, double iy);
 }
 
 struct MpiContext {
@@ -193,6 +195,61 @@ struct Solver {
         gpu_copy_h2d(B, hB.data(), sz);
         gpu_copy_h2d(v0, hV0.data(), sz);
     }
+
+    double scalar(const double* a, const double* b) {
+        double local = gpu_scalar_local(a, b, mpi.loc_Nx, mpi.loc_Ny, Ny);
+        double global = 0;
+        MPI_Allreduce(&local, &global, 1, MPI_DOUBLE, MPI_SUM, mpi.cart_comm);
+        return global * hx * hy;
+    }
+
+    void precond() {
+        double ix = 1.0 / (hx * hx), iy = 1.0 / (hy * hy);
+        gpu_precond(r, z, Q, mpi.loc_Nx, mpi.loc_Ny, Ny, ix, iy);
+    }
+
+    int solve(int maxIter = 100000, double delta = 1e-10) {
+        maxIter = min(maxIter, (M - 1) * (N - 1));
+        double ix = 1.0 / (hx * hx), iy = 1.0 / (hy * hy);
+
+        gpu_applyA(w, Ap, Q, mpi.loc_Nx, mpi.loc_Ny, Ny, ix, iy);
+        precond();
+        double rz = scalar(r, z);
+
+        for (int iter = 0; iter < maxIter; iter++) {
+            gpu_applyA(p, Ap, Q, mpi.loc_Nx, mpi.loc_Ny, Ny, ix, iy);
+            double denom = scalar(p, Ap);
+            if (denom <= 0) return -1;
+            double alpha = rz / denom;
+
+            for (int i = 1; i <= mpi.loc_Nx; i++) {
+                for (int j = 1; j <= mpi.loc_Ny; j++) {
+                    int k = i * Ny + j;
+                    w[k] += alpha * p[k];
+                    r[k] -= alpha * Ap[k];
+                }
+            }
+
+            double chNorm = fabs(alpha) * sqrt(scalar(p, p));
+            if (chNorm < delta) {
+                if (mpi.rank == 0)
+                    cout << "Iterations: " << iter + 1 << "\nChange norm (energy): " << chNorm << "\n";
+                return iter + 1;
+            }
+
+            precond();
+            double rzNew = scalar(r, z);
+            double beta = rzNew / rz;
+            for (int i = 1; i <= mpi.loc_Nx; i++) {
+                for (int j = 1; j <= mpi.loc_Ny; j++) {
+                    int k = i * Ny + j;
+                    p[k] = z[k] + beta * p[k];
+                }
+            }
+            rz = rzNew;
+        }
+        return -1;
+    }
 };
 
 static void chooseDims(int P, int Nx, int Ny, int dims[2]) {
@@ -242,35 +299,15 @@ int main(int argc, char** argv) {
     {
         Solver s(M, N, mpi);
         s.initHostThenUpload();
-
-        double ix = 1.0 / (s.hx * s.hx);
-        double iy = 1.0 / (s.hy * s.hy);
-        
-        vector<double> hApCpu(s.sz, 0.0);
-        vector<double> hV0(s.sz), hQ(s.sz), hApGpu(s.sz);
-
-        gpu_copy_d2h(hV0.data(), s.v0, s.sz);
-        gpu_copy_d2h(hQ.data(), s.Q, s.sz);
-
-        for (int i = 1; i <= mpi.loc_Nx; i++) {
-            for (int j = 1; j <= mpi.loc_Ny; j++) {
-                int k = i * s.Ny + j;
-                hApCpu[k] = (2 * ix + 2 * iy + hQ[k]) * hV0[k]
-                    - ix * (hV0[k - s.Ny] + hV0[k + s.Ny])
-                    - iy * (hV0[k - 1] + hV0[k + 1]);
-            }
-        }
-
-        gpu_applyA(s.v0, s.Ap, s.Q, mpi.loc_Nx, mpi.loc_Ny, s.Ny, ix, iy);
-        gpu_copy_d2h(hApGpu.data(), s.Ap, s.sz);
-
-        double maxDiff = 0;
-        for (size_t k = 0; k < s.sz; k++)
-            maxDiff = max(maxDiff, fabs(hApGpu[k] - hApCpu[k]));
-
+        MPI_Barrier(mpi.cart_comm);
+        double t0 = MPI_Wtime();
+        int iters = s.solve(100000, 1e-10);
+        double elapsed = MPI_Wtime() - t0;
         if (mpi.rank == 0) {
-            cout << "applyA GPU vs CPU max diff: " << maxDiff << "\n";
-            cout << "Solver constructed OK, grid " << M << "x" << N << "\n";
+            if (iters > 0)
+                cout << "Solved in " << iters << " iterations, time " << elapsed << " s\n";
+            else
+                cout << "Failed to converge!\n";
         }
     }
 
