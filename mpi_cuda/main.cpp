@@ -213,7 +213,13 @@ struct Solver {
         double ix = 1.0 / (hx * hx), iy = 1.0 / (hy * hy);
 
         gpu_applyA(w, Ap, Q, mpi.loc_Nx, mpi.loc_Ny, Ny, ix, iy);
-        precond();
+        for(int i=1; i<=mpi.loc_Nx; i++){
+            for(int j=1; j<=mpi.loc_Ny; j++){
+                int k = i*Ny + j;
+                r[k] = B[k] - Ap[k];
+            }
+        }
+	precond();
         double rz = scalar(r, z);
 
         for (int iter = 0; iter < maxIter; iter++) {

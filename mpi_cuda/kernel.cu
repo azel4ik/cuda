@@ -90,14 +90,14 @@ __global__ void scalarKernel(const double* a, const double* b, double* result,
     int i = blockIdx.y * blockDim.y + threadIdx.y + 1;
     int j = blockIdx.x * blockDim.x + threadIdx.x + 1;
     if (i > locNx || j > locNy) return;
-    int k = i * strideY + j + 1;
+    int k = i * strideY + j;
     atomicAddDouble(result, a[k] * b[k]);
 }
 
 extern "C" double gpu_scalar_local(const double* a, const double* b,
                                     int locNx, int locNy, int strideY)
 {
-    static double* d_result = nullptr;
+    static double* d_result = NULL;
     if (!d_result) CUDA_CHECK(cudaMalloc(&d_result, sizeof(double)));
     CUDA_CHECK(cudaMemset(d_result, 0, sizeof(double)));
 
