@@ -183,3 +183,6 @@ extern "C" void gpu_update_p(double* p, const double* z, double beta,
     updatePKernel<<<grid, block>>>(p, z, beta, locNx, locNy, strideY);
     CUDA_CHECK(cudaGetLastError());
 }
+extern "C" void gpu_copy_d2d(double* dst, const double* src, size_t count) {
+    CUDA_CHECK(cudaMemcpy(dst, src, count * sizeof(double), cudaMemcpyDeviceToDevice));
+}

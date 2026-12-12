@@ -21,6 +21,7 @@ extern "C" {
     void gpu_sub(const double* B, const double* Ap, double* r, int locNx, int locNy, int strideY);
     void gpu_update_wr(double* w, double* r, const double* p, const double* Ap, double alpha, int locNx, int locNy, int strideY);
     void gpu_update_p(double* p, const double* z, double beta, int locNx, int locNy, int strideY);
+    void gpu_copy_d2d(double* dst, const double* src, size_t count);
 }
 
 struct MpiContext {
@@ -218,6 +219,7 @@ struct Solver {
         gpu_applyA(w, Ap, Q, mpi.loc_Nx, mpi.loc_Ny, Ny, ix, iy);
         gpu_sub(B, Ap, r, mpi.loc_Nx, mpi.loc_Ny, Ny);
 	    precond();
+        gpu_copy_d2d(p, z, sz);
         double rz = scalar(r, z);
 
         for (int iter = 0; iter < maxIter; iter++) {

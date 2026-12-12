@@ -1,7 +1,8 @@
 {
   "ExpandedNodes": [
-    ""
+    "",
+    "\\mpi_cuda"
   ],
-  "SelectedNode": "\\Gaitova_var18MPI.sln",
+  "SelectedNode": "\\mpi_cuda\\main.cpp",
   "PreviewInSolutionExplorer": false
 }
