@@ -22,6 +22,10 @@ extern "C" {
     void gpu_update_wr(double* w, double* r, const double* p, const double* Ap, double alpha, int locNx, int locNy, int strideY);
     void gpu_update_p(double* p, const double* z, double beta, int locNx, int locNy, int strideY);
     void gpu_copy_d2d(double* dst, const double* src, size_t count);
+    void gpu_row_d2h(double*, const double*, int, int, int);
+    void gpu_row_h2d(double*, const double*, int, int, int);
+    void gpu_col_d2h(double*, const double*, int, int, int);
+    void gpu_col_h2d(double*, const double*, int, int, int);
 }
 
 struct MpiContext {
@@ -43,6 +47,9 @@ struct Solver {
 
     double* Q, * F, * B, * v0;
     double* w, * r, * z, * p, * Ap;
+    vector<double> sendLeft, recvLeft, sendRight, recvRight;
+    vector<double> sendBottom, recvBottom, sendTop, recvTop;
+    double haloTime = 0.0;
 
     Solver(int m, int n, MpiContext& info) : M(m), N(n), mpi(info) {
         hx = 2.0 / M;
@@ -212,6 +219,38 @@ struct Solver {
         gpu_precond(r, z, Q, mpi.loc_Nx, mpi.loc_Ny, Ny, ix, iy);
     }
 
+    void updateHalo(double* v) {
+        double t0 = MPI_Wtime();
+
+        sendLeft.resize(mpi.loc_Ny);   recvLeft.resize(mpi.loc_Ny);
+        sendRight.resize(mpi.loc_Ny);  recvRight.resize(mpi.loc_Ny);
+        sendBottom.resize(mpi.loc_Nx); recvBottom.resize(mpi.loc_Nx);
+        sendTop.resize(mpi.loc_Nx);    recvTop.resize(mpi.loc_Nx);
+
+        gpu_row_d2h(sendLeft.data(), v, 1, mpi.loc_Ny, Ny);
+        gpu_row_d2h(sendRight.data(), v, mpi.loc_Nx, mpi.loc_Ny, Ny);
+        gpu_col_d2h(sendBottom.data(), v, 1, mpi.loc_Nx, Ny);
+        gpu_col_d2h(sendTop.data(), v, mpi.loc_Ny, mpi.loc_Nx, Ny);
+
+        MPI_Request rq[8]; int n = 0;
+        MPI_Irecv(recvLeft.data(), mpi.loc_Ny, MPI_DOUBLE, mpi.left, 0, mpi.cart_comm, &rq[n++]);
+        MPI_Irecv(recvRight.data(), mpi.loc_Ny, MPI_DOUBLE, mpi.right, 1, mpi.cart_comm, &rq[n++]);
+        MPI_Isend(sendLeft.data(), mpi.loc_Ny, MPI_DOUBLE, mpi.left, 1, mpi.cart_comm, &rq[n++]);
+        MPI_Isend(sendRight.data(), mpi.loc_Ny, MPI_DOUBLE, mpi.right, 0, mpi.cart_comm, &rq[n++]);
+        MPI_Irecv(recvBottom.data(), mpi.loc_Nx, MPI_DOUBLE, mpi.bottom, 2, mpi.cart_comm, &rq[n++]);
+        MPI_Irecv(recvTop.data(), mpi.loc_Nx, MPI_DOUBLE, mpi.top, 3, mpi.cart_comm, &rq[n++]);
+        MPI_Isend(sendBottom.data(), mpi.loc_Nx, MPI_DOUBLE, mpi.bottom, 3, mpi.cart_comm, &rq[n++]);
+        MPI_Isend(sendTop.data(), mpi.loc_Nx, MPI_DOUBLE, mpi.top, 2, mpi.cart_comm, &rq[n++]);
+        MPI_Waitall(n, rq, MPI_STATUSES_IGNORE);
+
+        gpu_row_h2d(v, recvLeft.data(), 0, mpi.loc_Ny, Ny);
+        gpu_row_h2d(v, recvRight.data(), mpi.loc_Nx + 1, mpi.loc_Ny, Ny);
+        gpu_col_h2d(v, recvBottom.data(), 0, mpi.loc_Nx, Ny);
+        gpu_col_h2d(v, recvTop.data(), mpi.loc_Ny + 1, mpi.loc_Nx, Ny);
+
+        haloTime += MPI_Wtime() - t0;
+    }
+
     int solve(int maxIter = 100000, double delta = 1e-10) {
         maxIter = min(maxIter, (M - 1) * (N - 1));
         double ix = 1.0 / (hx * hx), iy = 1.0 / (hy * hy);
@@ -223,6 +262,7 @@ struct Solver {
         double rz = scalar(r, z);
 
         for (int iter = 0; iter < maxIter; iter++) {
+            updateHalo(p);
             gpu_applyA(p, Ap, Q, mpi.loc_Nx, mpi.loc_Ny, Ny, ix, iy);
             double denom = scalar(p, Ap);
             if (denom <= 0) return -1;

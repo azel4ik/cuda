@@ -186,3 +186,25 @@ extern "C" void gpu_update_p(double* p, const double* z, double beta,
 extern "C" void gpu_copy_d2d(double* dst, const double* src, size_t count) {
     CUDA_CHECK(cudaMemcpy(dst, src, count * sizeof(double), cudaMemcpyDeviceToDevice));
 }
+extern "C" void gpu_row_d2h(double* hostBuf, const double* devArr,
+                             int rowIndex, int count, int strideY) {
+    const double* src = devArr + (size_t)rowIndex * strideY + 1;
+    CUDA_CHECK(cudaMemcpy(hostBuf, src, count * sizeof(double), cudaMemcpyDeviceToHost));
+}
+extern "C" void gpu_row_h2d(double* devArr, const double* hostBuf,
+                             int rowIndex, int count, int strideY) {
+    double* dst = devArr + (size_t)rowIndex * strideY + 1;
+    CUDA_CHECK(cudaMemcpy(dst, hostBuf, count * sizeof(double), cudaMemcpyHostToDevice));
+}
+extern "C" void gpu_col_d2h(double* hostBuf, const double* devArr,
+                             int colIndex, int count, int strideY) {
+    const double* src = devArr + (size_t)1 * strideY + colIndex;
+    CUDA_CHECK(cudaMemcpy2D(hostBuf, sizeof(double), src, strideY * sizeof(double),
+                             sizeof(double), count, cudaMemcpyDeviceToHost));
+}
+extern "C" void gpu_col_h2d(double* devArr, const double* hostBuf,
+                             int colIndex, int count, int strideY) {
+    double* dst = devArr + (size_t)1 * strideY + colIndex;
+    CUDA_CHECK(cudaMemcpy2D(dst, strideY * sizeof(double), hostBuf, sizeof(double),
+                             sizeof(double), count, cudaMemcpyHostToDevice));
+}
