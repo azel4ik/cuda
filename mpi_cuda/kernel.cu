@@ -10,6 +10,28 @@
     } \
 } while (0)
 
+static double g_tApplyA = 0, g_tScalar = 0, g_tPrecond = 0;
+static double g_tSub = 0, g_tUpdateWR = 0, g_tUpdateP = 0;
+static double g_tH2D = 0, g_tD2H = 0;
+static cudaEvent_t g_evStart, g_evStop;
+static bool g_evInit = false;
+
+static void ensureEvents() {
+    if (!g_evInit) {
+        CUDA_CHECK(cudaEventCreate(&g_evStart));
+        CUDA_CHECK(cudaEventCreate(&g_evStop));
+        g_evInit = true;
+    }
+}
+
+static double timeIt() {
+    float ms = 0;
+    CUDA_CHECK(cudaEventRecord(g_evStop));
+    CUDA_CHECK(cudaEventSynchronize(g_evStop));
+    cudaEventElapsedTime(&ms, g_evStart, g_evStop);
+    return ms / 1000.0;
+}
+
 extern "C" {
 
 void gpu_select_device(int rank, int devicesPerNode) {
@@ -39,11 +61,17 @@ void gpu_memset_zero(double* ptr, size_t count) {
 }
 
 void gpu_copy_h2d(double* dst, const double* src, size_t count) {
+    ensureEvents();
+    CUDA_CHECK(cudaEventRecord(g_evStart));
     CUDA_CHECK(cudaMemcpy(dst, src, count * sizeof(double), cudaMemcpyHostToDevice));
+    g_tH2D += timeIt();
 }
 
 void gpu_copy_d2h(double* dst, const double* src, size_t count) {
+    ensureEvents();
+    CUDA_CHECK(cudaEventRecord(g_evStart));
     CUDA_CHECK(cudaMemcpy(dst, src, count * sizeof(double), cudaMemcpyDeviceToHost));
+    g_tD2H += timeIt();
 }
 
 } // extern "C"
@@ -62,15 +90,17 @@ __global__ void applyAKernel(const double* u, double* res, const double* Q,
             - iy * (u[k - 1] + u[k + 1]);
 }
 
-extern "C" 
-
-void gpu_applyA(const double* u, double* res, const double* Q,
+extern "C" void gpu_applyA(const double* u, double* res, const double* Q,
                             int locNx, int locNy, int strideY,
                             double ix, double iy)
 {
+    ensureEvents();
+    CUDA_CHECK(cudaEventRecord(g_evStart));
     dim3 block(16, 16);
     dim3 grid((locNy + block.x - 1) / block.x, (locNx + block.y - 1) / block.y);
     applyAKernel<<<grid, block>>>(u, res, Q, locNx, locNy, strideY, ix, iy);
+    CUDA_CHECK(cudaGetLastError());
+    g_tApplyA += timeIt();
 }
 
 __device__ double atomicAddDouble(double* address, double val) {
@@ -97,6 +127,9 @@ __global__ void scalarKernel(const double* a, const double* b, double* result,
 extern "C" double gpu_scalar_local(const double* a, const double* b,
                                     int locNx, int locNy, int strideY)
 {
+    ensureEvents();
+    CUDA_CHECK(cudaEventRecord(g_evStart));
+
     static double* d_result = NULL;
     if (!d_result) CUDA_CHECK(cudaMalloc(&d_result, sizeof(double)));
     CUDA_CHECK(cudaMemset(d_result, 0, sizeof(double)));
@@ -108,6 +141,7 @@ extern "C" double gpu_scalar_local(const double* a, const double* b,
 
     double h_result = 0;
     CUDA_CHECK(cudaMemcpy(&h_result, d_result, sizeof(double), cudaMemcpyDeviceToHost));
+    g_tScalar += timeIt();
     return h_result;
 }
 
@@ -126,10 +160,13 @@ extern "C" void gpu_precond(const double* r, double* z, const double* Q,
                              int locNx, int locNy, int strideY,
                              double ix, double iy)
 {
+    ensureEvents();
+    CUDA_CHECK(cudaEventRecord(g_evStart));
     dim3 block(16, 16);
     dim3 grid((locNy + block.x - 1) / block.x, (locNx + block.y - 1) / block.y);
     precondKernel<<<grid, block>>>(r, z, Q, locNx, locNy, strideY, ix, iy);
     CUDA_CHECK(cudaGetLastError());
+    g_tPrecond += timeIt();
 }
 
 __global__ void subKernel(const double* B, const double* Ap, double* r,
@@ -143,10 +180,13 @@ __global__ void subKernel(const double* B, const double* Ap, double* r,
 }
 extern "C" void gpu_sub(const double* B, const double* Ap, double* r,
                          int locNx, int locNy, int strideY) {
+    ensureEvents();
+    CUDA_CHECK(cudaEventRecord(g_evStart));
     dim3 block(16, 16);
     dim3 grid((locNy + block.x - 1) / block.x, (locNx + block.y - 1) / block.y);
     subKernel<<<grid, block>>>(B, Ap, r, locNx, locNy, strideY);
     CUDA_CHECK(cudaGetLastError());
+    g_tSub += timeIt();
 }
 
 __global__ void updateWRKernel(double* w, double* r, const double* p, const double* Ap,
@@ -161,10 +201,13 @@ __global__ void updateWRKernel(double* w, double* r, const double* p, const doub
 }
 extern "C" void gpu_update_wr(double* w, double* r, const double* p, const double* Ap,
                                double alpha, int locNx, int locNy, int strideY) {
+    ensureEvents();
+    CUDA_CHECK(cudaEventRecord(g_evStart));
     dim3 block(16, 16);
     dim3 grid((locNy + block.x - 1) / block.x, (locNx + block.y - 1) / block.y);
     updateWRKernel<<<grid, block>>>(w, r, p, Ap, alpha, locNx, locNy, strideY);
     CUDA_CHECK(cudaGetLastError());
+    g_tUpdateWR += timeIt();
 }
 
 __global__ void updatePKernel(double* p, const double* z, double beta,
@@ -178,14 +221,19 @@ __global__ void updatePKernel(double* p, const double* z, double beta,
 }
 extern "C" void gpu_update_p(double* p, const double* z, double beta,
                               int locNx, int locNy, int strideY) {
+    ensureEvents();
+    CUDA_CHECK(cudaEventRecord(g_evStart));
     dim3 block(16, 16);
     dim3 grid((locNy + block.x - 1) / block.x, (locNx + block.y - 1) / block.y);
     updatePKernel<<<grid, block>>>(p, z, beta, locNx, locNy, strideY);
     CUDA_CHECK(cudaGetLastError());
+    g_tUpdateP += timeIt();
 }
+
 extern "C" void gpu_copy_d2d(double* dst, const double* src, size_t count) {
     CUDA_CHECK(cudaMemcpy(dst, src, count * sizeof(double), cudaMemcpyDeviceToDevice));
 }
+
 extern "C" void gpu_row_d2h(double* hostBuf, const double* devArr,
                              int rowIndex, int count, int strideY) {
     const double* src = devArr + (size_t)rowIndex * strideY + 1;
@@ -207,4 +255,12 @@ extern "C" void gpu_col_h2d(double* devArr, const double* hostBuf,
     double* dst = devArr + (size_t)1 * strideY + colIndex;
     CUDA_CHECK(cudaMemcpy2D(dst, strideY * sizeof(double), hostBuf, sizeof(double),
                              sizeof(double), count, cudaMemcpyHostToDevice));
+}
+
+extern "C" void gpu_get_timings(double* tApplyA, double* tScalar, double* tPrecond,
+                                 double* tSub, double* tUpdateWR, double* tUpdateP,
+                                 double* tH2D, double* tD2H) {
+    *tApplyA = g_tApplyA; *tScalar = g_tScalar; *tPrecond = g_tPrecond;
+    *tSub = g_tSub; *tUpdateWR = g_tUpdateWR; *tUpdateP = g_tUpdateP;
+    *tH2D = g_tH2D; *tD2H = g_tD2H;
 }

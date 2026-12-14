@@ -1,4 +1,4 @@
-#define NOMINMAX
+﻿#define NOMINMAX
 #include <mpi.h>
 #include <iostream>
 #include <vector>
@@ -9,6 +9,7 @@
 using namespace std;
 
 extern "C" {
+    void gpu_get_timings(double*, double*, double*, double*, double*, double*, double*, double*);
     void gpu_select_device(int rank, int devicesPerNode);
     double* gpu_alloc(size_t count);
     void gpu_free(double* ptr);
@@ -337,6 +338,28 @@ int main(int argc, char** argv) {
         MPI_Barrier(mpi.cart_comm);
         double t0 = MPI_Wtime();
         int iters = s.solve(100000, 1e-10);
+        double tApplyA, tScalar, tPrecond, tSub, tUpdateWR, tUpdateP, tH2D, tD2H;
+        gpu_get_timings(&tApplyA, &tScalar, &tPrecond, &tSub, &tUpdateWR, &tUpdateP, &tH2D, &tD2H);
+
+        double tHalo = s.haloTime;
+        double vals[9] = { tApplyA, tScalar, tPrecond, tSub, tUpdateWR, tUpdateP, tH2D, tD2H, tHalo };
+        double maxVals[9];
+        MPI_Reduce(vals, maxVals, 9, MPI_DOUBLE, MPI_MAX, 0, mpi.cart_comm);
+
+        if (mpi.rank == 0) {
+            cout << "--- Детальные времена ---\n";
+            cout << "applyA: " << maxVals[0] << " s\n"
+                << "scalar (редукции): " << maxVals[1] << " s\n"
+                << "precond: " << maxVals[2] << " s\n"
+                << "sub (r=B-Ap): " << maxVals[3] << " s\n"
+                << "update w,r: " << maxVals[4] << " s\n"
+                << "update p: " << maxVals[5] << " s\n"
+                << "copy H2D (init): " << maxVals[6] << " s\n"
+                << "copy D2H: " << maxVals[7] << " s\n"
+                << "обмен ореолами (halo): " << maxVals[8] << " s\n"
+                << "сумма частей: " << (maxVals[0] + maxVals[1] + maxVals[2] + maxVals[3] + maxVals[4] + maxVals[5] + maxVals[6] + maxVals[7] + maxVals[8]) << " s\n"
+                << "общее время solve(): " << elapsed << " s\n";
+        }
         double elapsed = MPI_Wtime() - t0;
         if (mpi.rank == 0) {
             if (iters > 0)
