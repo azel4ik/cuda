@@ -124,9 +124,19 @@ __global__ void scalarKernel(const double* a, const double* b, double* result,
 {
     int i = blockIdx.y * blockDim.y + threadIdx.y + 1;
     int j = blockIdx.x * blockDim.x + threadIdx.x + 1;
-    if (i > locNx || j > locNy) return;
-    int k = i * strideY + j;
-    atomicAddDouble(result, a[k] * b[k]);
+
+    double val = 0.0;
+    if (i <= locNx && j <= locNy) {
+        int k = i * strideY + j;
+        val = a[k] * b[k];
+    }
+
+    for (int offset = 16; offset > 0; offset >>= 1)
+        val += __shfl_down(val, offset);
+
+    int linearTid = threadIdx.y * blockDim.x + threadIdx.x;
+    int lane = linearTid & 31;
+    if (lane == 0) atomicAddDouble(result, val);
 }
 
 extern "C" double gpu_scalar_local(const double* a, const double* b,
