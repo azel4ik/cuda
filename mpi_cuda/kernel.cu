@@ -10,6 +10,7 @@
     } \
 } while (0)
 
+#ifdef PROFILE
 static double g_tApplyA = 0, g_tScalar = 0, g_tPrecond = 0;
 static double g_tSub = 0, g_tUpdateWR = 0, g_tUpdateP = 0;
 static double g_tH2D = 0, g_tD2H = 0;
@@ -31,6 +32,13 @@ static double timeIt() {
     cudaEventElapsedTime(&ms, g_evStart, g_evStop);
     return ms / 1000.0;
 }
+
+#define PROF_START() do { ensureEvents(); CUDA_CHECK(cudaEventRecord(g_evStart)); } while(0)
+#define PROF_STOP(acc) do { acc += timeIt(); } while(0)
+#else
+#define PROF_START()
+#define PROF_STOP(acc)
+#endif
 
 extern "C" {
 
@@ -61,17 +69,15 @@ void gpu_memset_zero(double* ptr, size_t count) {
 }
 
 void gpu_copy_h2d(double* dst, const double* src, size_t count) {
-    ensureEvents();
-    CUDA_CHECK(cudaEventRecord(g_evStart));
+    PROF_START();
     CUDA_CHECK(cudaMemcpy(dst, src, count * sizeof(double), cudaMemcpyHostToDevice));
-    g_tH2D += timeIt();
+    PROF_STOP(g_tH2D);
 }
 
 void gpu_copy_d2h(double* dst, const double* src, size_t count) {
-    ensureEvents();
-    CUDA_CHECK(cudaEventRecord(g_evStart));
+    PROF_START();
     CUDA_CHECK(cudaMemcpy(dst, src, count * sizeof(double), cudaMemcpyDeviceToHost));
-    g_tD2H += timeIt();
+    PROF_STOP(g_tD2H);
 }
 
 } // extern "C"
@@ -94,13 +100,12 @@ extern "C" void gpu_applyA(const double* u, double* res, const double* Q,
                             int locNx, int locNy, int strideY,
                             double ix, double iy)
 {
-    ensureEvents();
-    CUDA_CHECK(cudaEventRecord(g_evStart));
+    PROF_START();
     dim3 block(16, 16);
     dim3 grid((locNy + block.x - 1) / block.x, (locNx + block.y - 1) / block.y);
     applyAKernel<<<grid, block>>>(u, res, Q, locNx, locNy, strideY, ix, iy);
     CUDA_CHECK(cudaGetLastError());
-    g_tApplyA += timeIt();
+    PROF_STOP(g_tApplyA);
 }
 
 __device__ double atomicAddDouble(double* address, double val) {
@@ -127,8 +132,7 @@ __global__ void scalarKernel(const double* a, const double* b, double* result,
 extern "C" double gpu_scalar_local(const double* a, const double* b,
                                     int locNx, int locNy, int strideY)
 {
-    ensureEvents();
-    CUDA_CHECK(cudaEventRecord(g_evStart));
+    PROF_START();
 
     static double* d_result = NULL;
     if (!d_result) CUDA_CHECK(cudaMalloc(&d_result, sizeof(double)));
@@ -141,7 +145,7 @@ extern "C" double gpu_scalar_local(const double* a, const double* b,
 
     double h_result = 0;
     CUDA_CHECK(cudaMemcpy(&h_result, d_result, sizeof(double), cudaMemcpyDeviceToHost));
-    g_tScalar += timeIt();
+    PROF_STOP(g_tScalar);
     return h_result;
 }
 
@@ -160,13 +164,12 @@ extern "C" void gpu_precond(const double* r, double* z, const double* Q,
                              int locNx, int locNy, int strideY,
                              double ix, double iy)
 {
-    ensureEvents();
-    CUDA_CHECK(cudaEventRecord(g_evStart));
+    PROF_START();
     dim3 block(16, 16);
     dim3 grid((locNy + block.x - 1) / block.x, (locNx + block.y - 1) / block.y);
     precondKernel<<<grid, block>>>(r, z, Q, locNx, locNy, strideY, ix, iy);
     CUDA_CHECK(cudaGetLastError());
-    g_tPrecond += timeIt();
+    PROF_STOP(g_tPrecond);
 }
 
 __global__ void subKernel(const double* B, const double* Ap, double* r,
@@ -180,13 +183,12 @@ __global__ void subKernel(const double* B, const double* Ap, double* r,
 }
 extern "C" void gpu_sub(const double* B, const double* Ap, double* r,
                          int locNx, int locNy, int strideY) {
-    ensureEvents();
-    CUDA_CHECK(cudaEventRecord(g_evStart));
+    PROF_START();
     dim3 block(16, 16);
     dim3 grid((locNy + block.x - 1) / block.x, (locNx + block.y - 1) / block.y);
     subKernel<<<grid, block>>>(B, Ap, r, locNx, locNy, strideY);
     CUDA_CHECK(cudaGetLastError());
-    g_tSub += timeIt();
+    PROF_STOP(g_tSub);
 }
 
 __global__ void updateWRKernel(double* w, double* r, const double* p, const double* Ap,
@@ -201,13 +203,12 @@ __global__ void updateWRKernel(double* w, double* r, const double* p, const doub
 }
 extern "C" void gpu_update_wr(double* w, double* r, const double* p, const double* Ap,
                                double alpha, int locNx, int locNy, int strideY) {
-    ensureEvents();
-    CUDA_CHECK(cudaEventRecord(g_evStart));
+    PROF_START();
     dim3 block(16, 16);
     dim3 grid((locNy + block.x - 1) / block.x, (locNx + block.y - 1) / block.y);
     updateWRKernel<<<grid, block>>>(w, r, p, Ap, alpha, locNx, locNy, strideY);
     CUDA_CHECK(cudaGetLastError());
-    g_tUpdateWR += timeIt();
+    PROF_STOP(g_tUpdateWR);
 }
 
 __global__ void updatePKernel(double* p, const double* z, double beta,
@@ -221,13 +222,12 @@ __global__ void updatePKernel(double* p, const double* z, double beta,
 }
 extern "C" void gpu_update_p(double* p, const double* z, double beta,
                               int locNx, int locNy, int strideY) {
-    ensureEvents();
-    CUDA_CHECK(cudaEventRecord(g_evStart));
+    PROF_START();
     dim3 block(16, 16);
     dim3 grid((locNy + block.x - 1) / block.x, (locNx + block.y - 1) / block.y);
     updatePKernel<<<grid, block>>>(p, z, beta, locNx, locNy, strideY);
     CUDA_CHECK(cudaGetLastError());
-    g_tUpdateP += timeIt();
+    PROF_STOP(g_tUpdateP);
 }
 
 extern "C" void gpu_copy_d2d(double* dst, const double* src, size_t count) {
@@ -257,6 +257,7 @@ extern "C" void gpu_col_h2d(double* devArr, const double* hostBuf,
                              sizeof(double), count, cudaMemcpyHostToDevice));
 }
 
+#ifdef PROFILE
 extern "C" void gpu_get_timings(double* tApplyA, double* tScalar, double* tPrecond,
                                  double* tSub, double* tUpdateWR, double* tUpdateP,
                                  double* tH2D, double* tD2H) {
@@ -264,3 +265,4 @@ extern "C" void gpu_get_timings(double* tApplyA, double* tScalar, double* tPreco
     *tSub = g_tSub; *tUpdateWR = g_tUpdateWR; *tUpdateP = g_tUpdateP;
     *tH2D = g_tH2D; *tD2H = g_tD2H;
 }
+#endif

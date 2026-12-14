@@ -1,10 +1,16 @@
-ARCH       ?= sm_60
+﻿ARCH       ?= sm_60
 HOST_COMP  ?= mpicc
 CUDA_HOME  ?= /usr/local/cuda
 
 NVCC       = nvcc
 NVCCFLAGS  = -arch=$(ARCH) -ccbin $(HOST_COMP) -O3
 CXXFLAGS   = -O3 -std=c++11
+
+# Если задан PROFILE, добавляем -DPROFILE в оба компилятора
+ifdef PROFILE
+NVCCFLAGS += -DPROFILE
+CXXFLAGS  += -DPROFILE
+endif
 
 TARGET = solver_cuda
 

@@ -9,7 +9,9 @@
 using namespace std;
 
 extern "C" {
+#ifdef PROFILE
     void gpu_get_timings(double*, double*, double*, double*, double*, double*, double*, double*);
+#endif
     void gpu_select_device(int rank, int devicesPerNode);
     double* gpu_alloc(size_t count);
     void gpu_free(double* ptr);
@@ -258,7 +260,7 @@ struct Solver {
 
         gpu_applyA(w, Ap, Q, mpi.loc_Nx, mpi.loc_Ny, Ny, ix, iy);
         gpu_sub(B, Ap, r, mpi.loc_Nx, mpi.loc_Ny, Ny);
-	    precond();
+        precond();
         gpu_copy_d2d(p, z, sz);
         double rz = scalar(r, z);
 
@@ -302,6 +304,8 @@ static void chooseDims(int P, int Nx, int Ny, int dims[2]) {
 }
 
 int main(int argc, char** argv) {
+    double tInitStart = MPI_Wtime(); 
+
     int provided;
     MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
 
@@ -332,12 +336,20 @@ int main(int argc, char** argv) {
 
     gpu_select_device(mpi.rank, devicesPerNode);
 
+    double tInitEnd = MPI_Wtime(); 
+
+    double elapsed = 0.0;
+    int iters = 0;
+
     {
         Solver s(M, N, mpi);
         s.initHostThenUpload();
         MPI_Barrier(mpi.cart_comm);
         double t0 = MPI_Wtime();
-        int iters = s.solve(100000, 1e-10);
+        iters = s.solve(100000, 1e-10);
+        elapsed = MPI_Wtime() - t0;
+
+#ifdef PROFILE
         double tApplyA, tScalar, tPrecond, tSub, tUpdateWR, tUpdateP, tH2D, tD2H;
         gpu_get_timings(&tApplyA, &tScalar, &tPrecond, &tSub, &tUpdateWR, &tUpdateP, &tH2D, &tD2H);
 
@@ -360,8 +372,10 @@ int main(int argc, char** argv) {
                 << "сумма частей: " << (maxVals[0] + maxVals[1] + maxVals[2] + maxVals[3] + maxVals[4] + maxVals[5] + maxVals[6] + maxVals[7] + maxVals[8]) << " s\n"
                 << "общее время solve(): " << elapsed << " s\n";
         }
-        double elapsed = MPI_Wtime() - t0;
+#endif
+
         if (mpi.rank == 0) {
+            cout << "Init time: " << (tInitEnd - tInitStart) << " s\n";
             if (iters > 0)
                 cout << "Solved in " << iters << " iterations, time " << elapsed << " s\n";
             else
@@ -369,6 +383,12 @@ int main(int argc, char** argv) {
         }
     }
 
+    double tFinalStart = MPI_Wtime(); 
     MPI_Finalize();
+    double tFinalEnd = MPI_Wtime();
+    if (mpi.rank == 0) {
+        cout << "Finalize time: " << (tFinalEnd - tFinalStart) << " s\n";
+    }
+
     return 0;
 }

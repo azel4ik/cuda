@@ -3,6 +3,6 @@
     "",
     "\\mpi_cuda"
   ],
-  "SelectedNode": "\\mpi_cuda\\main.cpp",
+  "SelectedNode": "\\mpi_cuda\\kernel.cu",
   "PreviewInSolutionExplorer": false
 }
