@@ -304,10 +304,10 @@ static void chooseDims(int P, int Nx, int Ny, int dims[2]) {
 }
 
 int main(int argc, char** argv) {
-    double tInitStart = MPI_Wtime(); 
-
     int provided;
     MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
+
+    double tInitStart = MPI_Wtime();
 
     MpiContext mpi;
     MPI_Comm_rank(MPI_COMM_WORLD, &mpi.rank);
