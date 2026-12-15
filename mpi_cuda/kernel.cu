@@ -136,7 +136,7 @@ __global__ void scalarKernel(const double* a, const double* b, double* result,
 
     int linearTid = threadIdx.y * blockDim.x + threadIdx.x;
     int lane = linearTid & 31;
-    if (lane == 0) atomicAddDouble(result, val);
+    if (lane == 0) atomicAdd(result, val);
 }
 
 extern "C" double gpu_scalar_local(const double* a, const double* b,
