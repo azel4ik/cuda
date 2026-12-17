@@ -1,6 +1,8 @@
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
+using namespace std;
 
 #define CUDA_CHECK(call) do { \
     cudaError_t err__ = (call); \
@@ -119,7 +121,7 @@ __device__ double atomicAddDouble(double* address, double val) {
     return __longlong_as_double(old);
 }
 
-__global__ void scalarKernel(const double* a, const double* b, double* result,
+__global__ void scalarKernel(const double* a, const double* b, double* partial,
                               int locNx, int locNy, int strideY)
 {
     int i = blockIdx.y * blockDim.y + threadIdx.y + 1;
@@ -136,7 +138,12 @@ __global__ void scalarKernel(const double* a, const double* b, double* result,
 
     int linearTid = threadIdx.y * blockDim.x + threadIdx.x;
     int lane = linearTid & 31;
-    if (lane == 0) atomicAdd(result, val);
+    if (lane == 0) {
+        int warpInBlock = linearTid >> 5;
+        int warpsPerBlock = (blockDim.x * blockDim.y) >> 5;
+        int blockId = blockIdx.y * gridDim.x + blockIdx.x;
+        partial[(size_t)blockId * warpsPerBlock + warpInBlock] = val;
+    }
 }
 
 extern "C" double gpu_scalar_local(const double* a, const double* b,
@@ -144,19 +151,31 @@ extern "C" double gpu_scalar_local(const double* a, const double* b,
 {
     PROF_START();
 
-    static double* d_result = NULL;
-    if (!d_result) CUDA_CHECK(cudaMalloc(&d_result, sizeof(double)));
-    CUDA_CHECK(cudaMemset(d_result, 0, sizeof(double)));
-
     dim3 block(16, 16);
     dim3 grid((locNy + block.x - 1) / block.x, (locNx + block.y - 1) / block.y);
-    scalarKernel<<<grid, block>>>(a, b, d_result, locNx, locNy, strideY);
+    int warpsPerBlock = (block.x * block.y) / 32;
+    size_t numWarps = (size_t)grid.x * grid.y * warpsPerBlock;
+
+    static double* d_partial = NULL;
+    static size_t d_partial_cap = 0;
+    if (numWarps > d_partial_cap) {
+        if (d_partial) cudaFree(d_partial);
+        CUDA_CHECK(cudaMalloc(&d_partial, numWarps * sizeof(double)));
+        d_partial_cap = numWarps;
+    }
+
+    scalarKernel<<<grid, block>>>(a, b, d_partial, locNx, locNy, strideY);
     CUDA_CHECK(cudaGetLastError());
 
-    double h_result = 0;
-    CUDA_CHECK(cudaMemcpy(&h_result, d_result, sizeof(double), cudaMemcpyDeviceToHost));
+    static vector<double> h_partial;
+    h_partial.resize(numWarps);
+    CUDA_CHECK(cudaMemcpy(h_partial.data(), d_partial, numWarps * sizeof(double), cudaMemcpyDeviceToHost));
+
+    double sum = 0.0;
+    for (size_t k = 0; k < numWarps; k++) sum += h_partial[k];
+
     PROF_STOP(g_tScalar);
-    return h_result;
+    return sum;
 }
 
 __global__ void precondKernel(const double* r, double* z, const double* Q,
